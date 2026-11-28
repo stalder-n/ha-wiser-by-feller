@@ -26,11 +26,6 @@ TO_REDACT = (
 
 def _coordinator_meta(coordinator: WiserCoordinator) -> dict[str, Any]:
     """Return coordinator runtime/capability metadata useful for debugging."""
-    try:
-        websocket_idle = coordinator._ws.is_idle()  # noqa: SLF001
-    except Exception:  # noqa: BLE001 - diagnostics must never fail
-        websocket_idle = None
-
     return {
         "last_update_success": coordinator.last_update_success,
         "last_exception": (
@@ -46,7 +41,7 @@ def _coordinator_meta(coordinator: WiserCoordinator) -> dict[str, Any]:
         "gateway_supports_sensors": coordinator.gateway_supports_sensors,
         "gateway_supports_hvac_groups": coordinator.gateway_supports_hvac_groups,
         "api_host": coordinator.api_host,
-        "websocket_idle": websocket_idle,
+        "websocket_idle": not coordinator.websocket_connected,
         "counts": {
             "loads": len(coordinator.loads or {}),
             "devices": len(coordinator.devices or {}),

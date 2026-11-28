@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 from aiowiserbyfeller import Device, Load
-from homeassistant.core import callback
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
 from .coordinator import WiserCoordinator, get_unique_id
 from .util import resolve_device_name
+
+
+def has_legacy_light_entity(
+    hass: HomeAssistant, entry: ConfigEntry, device: Device, load: Load
+) -> bool:
+    """Check whether this switch load already has a light entity on this entry."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        "light", DOMAIN, get_unique_id(device, load)
+    )
+    if entity_id is None:
+        return False
+    registered = registry.async_get(entity_id)
+    return registered is not None and registered.config_entry_id == entry.entry_id
 
 
 class WiserEntity(CoordinatorEntity["WiserCoordinator"]):

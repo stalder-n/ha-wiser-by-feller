@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import json
 import logging
 from types import MappingProxyType
 from typing import Any
 
+from aiohttp import ClientError, WSMsgType
 from aiowiserbyfeller import (
     AuthorizationFailed,
     Button,
@@ -20,7 +22,6 @@ from aiowiserbyfeller import (
     SystemFlag,
     UnauthorizedUser,
     UnsuccessfulRequest,
-    Websocket,
     WiserByFellerAPI,
 )
 from aiowiserbyfeller.const import LOAD_SUBTYPE_ONOFF_DTO, LOAD_TYPE_ONOFF
@@ -34,6 +35,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
 )
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -54,6 +56,7 @@ from .util import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_WEBSOCKET_RETRY_DELAY = 30
 
 
 def get_unique_id(device: Device, load: Load | None) -> str:
@@ -98,8 +101,10 @@ class WiserCoordinator(DataUpdateCoordinator[None]):
         self._gateway_info: dict[str, Any] | None = None
         self._managed_buttons: dict[int, Any] | None = None
         self._findme_button_future: asyncio.Future | None = None
-        self._ws = Websocket(host, token, _LOGGER)
-        self._ws_was_idle = False
+        self._ws_url = f"ws://{host}/api"
+        self._ws_token = token
+        self._ws_task: asyncio.Task[None] | None = None
+        self.websocket_connected = False
 
     @property
     def loads(self) -> dict[int, Load] | None:
@@ -629,9 +634,8 @@ class WiserCoordinator(DataUpdateCoordinator[None]):
                 async with asyncio.timeout(10):
                     await self.async_update_scenes()
 
-            if self._system_flags is None:
-                async with asyncio.timeout(10):
-                    await self.async_update_system_flags()
+            async with asyncio.timeout(10):
+                await self.async_update_system_flags()
 
             if self._sensors is None and self.gateway_supports_sensors:
                 async with asyncio.timeout(10):
@@ -658,20 +662,6 @@ class WiserCoordinator(DataUpdateCoordinator[None]):
 
             _LOGGER.debug("Successfully updated data from µGateway.")
 
-            # Reconnect WebSocket if it has died
-            if self._ws.is_idle():
-                if not self._ws_was_idle:
-                    _LOGGER.warning(
-                        "WebSocket connection to µGateway is idle/disconnected. Reconnecting..."
-                    )
-                    self._ws_was_idle = True
-                await self.ws_close()
-                self._ws.reset_error_count()
-                self._ws.init()
-            elif self._ws_was_idle:
-                _LOGGER.info("WebSocket connection to µGateway re-established.")
-                self._ws_was_idle = False
-
         except asyncio.TimeoutError as err:
             raise UpdateFailed("Timeout while fetching data from µGateway") from err
         except (AuthorizationFailed, UnauthorizedUser) as err:
@@ -684,14 +674,48 @@ class WiserCoordinator(DataUpdateCoordinator[None]):
             raise ConfigEntryError from err
 
     async def ws_close(self) -> None:
-        """Close the WebSocket connection if it exists."""
-        await self._ws.async_close()
+        """Stop the listener and wait for the transport to close."""
+        if self._ws_task is not None:
+            self._ws_task.cancel()
+            await asyncio.gather(self._ws_task, return_exceptions=True)
+            self._ws_task = None
 
     def ws_init(self) -> None:
-        """Set up websocket with µGateway to receive load updates."""
-        self._ws.subscribe(self.ws_update_data)
-        self._ws.init()
-        # WebSocket reconnection is handled in _async_update_data()
+        """Start one listener for this config entry."""
+        if self._ws_task is None or self._ws_task.done():
+            self._ws_task = self.hass.async_create_background_task(
+                self._async_listen_websocket(), "Wiser gateway WebSocket"
+            )
+
+    async def _async_listen_websocket(self) -> None:
+        """Reconnect after a dropped gateway connection until unloaded."""
+        session = async_get_clientsession(self.hass)
+        reconnecting = False
+        while True:
+            try:
+                async with session.ws_connect(
+                    self._ws_url,
+                    headers={"Authorization": f"Bearer {self._ws_token}"},
+                    heartbeat=20,
+                ) as socket:
+                    self.websocket_connected = True
+                    if reconnecting:
+                        await self.async_request_refresh()
+                    async for message in socket:
+                        if message.type is WSMsgType.TEXT:
+                            try:
+                                self.ws_update_data(json.loads(message.data))
+                            except (KeyError, TypeError, ValueError):
+                                _LOGGER.debug(
+                                    "Ignoring malformed Wiser WebSocket message"
+                                )
+            except (ClientError, OSError, TimeoutError) as err:
+                _LOGGER.debug("Wiser WebSocket disconnected: %s", err)
+            finally:
+                self.websocket_connected = False
+
+            reconnecting = True
+            await asyncio.sleep(_WEBSOCKET_RETRY_DELAY)
 
     def ws_update_data(self, data: dict) -> None:
         """Process websocket data update."""
@@ -732,7 +756,7 @@ class WiserCoordinator(DataUpdateCoordinator[None]):
                 None,
             )
             if flag is not None:
-                flag.raw_data = flag_data
+                flag.raw_data = {**flag.raw_data, **flag_data}
             elif self._system_flags is not None:
                 # A flag created outside Home Assistant — add it so its entity
                 # appears without waiting for the next poll.

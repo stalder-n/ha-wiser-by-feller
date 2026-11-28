@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import WiserCoordinator
-from .entity import WiserEntity
+from .entity import WiserEntity, has_legacy_light_entity
 
 PARALLEL_UPDATES = 0
 _LOGGER = logging.getLogger(__name__)
@@ -81,7 +81,11 @@ async def async_setup_entry(
 
         if await coordinator.async_is_onoff_impulse_load(load):
             continue  # See button.py
-        if isinstance(load, OnOff) and load.kind == KIND_SWITCH:
+        if (
+            isinstance(load, OnOff)
+            and load.kind == KIND_SWITCH
+            and not has_legacy_light_entity(hass, entry, device, load)
+        ):
             entities.append(WiserOnOffSwitchEntity(coordinator, load, device, room))
 
     if entities:

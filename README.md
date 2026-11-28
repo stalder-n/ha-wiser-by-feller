@@ -80,6 +80,8 @@ A Wiser device is a physical piece of hardware in your installation, such as a l
 
 In Home Assistant, each load is represented as its own device. This means a Wiser light switch with two loads will appear as two separate Home Assistant devices.
 
+Existing Wiser outlets and fans registered as Home Assistant lights keep their entity IDs when upgrading. Newly added Wiser switch loads appear as switches.
+
 Some Wiser devices have no loads at all, such as scene buttons or secondary switches ("Nebenstellen"). These are still represented as a single Home Assistant device. They only have the identify entity but are also selectable in the status LED service (see [below](#-status-leds)).
 
 ### 🕹️ Identify buttons for devices

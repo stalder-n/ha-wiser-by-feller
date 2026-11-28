@@ -16,14 +16,12 @@ mv tmp custom_components/wiser_by_feller/manifest.json
 ROOT_DIR="$(pwd)"
 STAGING_DIR="$(mktemp -d)"
 ARCHIVE_PATH="dist/wiser_by_feller.zip"
+trap 'rm -rf "$STAGING_DIR"' EXIT
 
 mkdir -p "dist"
-rm -rf "$ARCHIVE_PATH"
 
 git archive HEAD custom_components/wiser_by_feller | tar -x -C "$STAGING_DIR"
+cp custom_components/wiser_by_feller/manifest.json "$STAGING_DIR/custom_components/wiser_by_feller/manifest.json"
 
 cd "$STAGING_DIR"
-zip -r "$ROOT_DIR/$ARCHIVE_PATH" custom_components
-
-cd - >/dev/null
-rm -rf "$STAGING_DIR"
+python3 -m zipfile -c "$ROOT_DIR/$ARCHIVE_PATH" custom_components

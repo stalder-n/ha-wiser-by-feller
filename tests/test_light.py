@@ -9,7 +9,10 @@ from homeassistant.components.light import (
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_RGBW_COLOR,
 )
+from homeassistant.helpers import entity_registry as er
+import pytest
 
+from custom_components.wiser_by_feller.const import DOMAIN
 from custom_components.wiser_by_feller.coordinator import WiserCoordinator
 from custom_components.wiser_by_feller.light import (
     WiserDimEntity,
@@ -260,3 +263,45 @@ async def test_impulse_onoff_skipped_from_light(
     # No light entity should have been registered
     light_states = hass.states.async_entity_ids("light")
     assert len(light_states) == 0
+
+
+@pytest.mark.parametrize("legacy_light", [True, False])
+async def test_switch_load_uses_existing_light_or_new_switch(
+    hass, mock_config_entry, mock_coordinator, legacy_light
+):
+    """Preserve existing light entity IDs and expose new loads as switches."""
+    mock_config_entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    device = _make_device()
+    load = _make_load(OnOff, KIND_SWITCH)
+    load.channel = 0
+    unique_id = f"{device.id}_0"
+    expected_platform = "switch"
+    other_platform = "light"
+    if legacy_light:
+        expected_platform, other_platform = other_platform, expected_platform
+        registry.async_get_or_create(
+            "light",
+            DOMAIN,
+            unique_id,
+            config_entry=mock_config_entry,
+            suggested_object_id="existing_wiser_outlet",
+        )
+
+    mock_coordinator.loads = {load.id: load}
+    mock_coordinator.devices = {device.id: device}
+    mock_coordinator.states = {load.id: load.raw_state}
+
+    with patch(
+        "custom_components.wiser_by_feller.WiserCoordinator",
+        return_value=mock_coordinator,
+    ):
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    entity_id = registry.async_get_entity_id(expected_platform, DOMAIN, unique_id)
+    assert entity_id is not None
+    if legacy_light:
+        assert entity_id == "light.existing_wiser_outlet"
+    assert hass.states.get(entity_id).state == "on"
+    assert registry.async_get_entity_id(other_platform, DOMAIN, unique_id) is None

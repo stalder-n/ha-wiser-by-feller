@@ -199,6 +199,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         site = await api.async_get_site_info()
 
         await self.async_set_unique_id(info["sn"])
+        if self.source == config_entries.SOURCE_RECONFIGURE:
+            self._abort_if_unique_id_mismatch(reason="wrong_device")
         if not allow_existing:
             self._abort_if_unique_id_configured({CONF_HOST: user_input[CONF_HOST]})
             self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST]})
@@ -247,11 +249,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ConnectionTimeoutError:
                 errors["base"] = "connection_timeout"
                 _LOGGER.exception("Connection timeout")
+            except AbortFlow:
+                raise
             except Exception:
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
             else:
-                self._abort_if_unique_id_mismatch(reason="wrong_device")
                 return self.async_update_reload_and_abort(reconfigure_entry, data=info)
 
         return self.async_show_form(
