@@ -1,0 +1,46 @@
+{
+  "entity": {
+    "sensor": {
+      "wlan_resets": {
+        "default": "mdi:wifi-alert"
+      },
+      "max_tasks": {
+        "default": "mdi:list-box-outline"
+      },
+      "reboot_cause": {
+        "default": "mdi:restart-alert"
+      },
+      "sockets": {
+        "default": "mdi:arrow-expand-horizontal"
+      },
+      "last_reboot": {
+        "default": "mdi:clock-start"
+      }
+    },
+    "binary_sensor": {
+      "rain": {
+        "default": "mdi:weather-rainy"
+      },
+      "hail": {
+        "default": "mdi:weather-hail"
+      }
+    }
+  },
+  "services": {
+    "create_system_flag": {
+      "service": "mdi:flag-plus"
+    },
+    "update_system_flag": {
+      "service": "mdi:flag"
+    },
+    "delete_system_flag": {
+      "service": "mdi:flag-remove"
+    },
+    "assign_scene_flag": {
+      "service": "mdi:flag-triangle"
+    },
+    "unassign_scene_flag": {
+      "service": "mdi:flag-off"
+    }
+  }
+}

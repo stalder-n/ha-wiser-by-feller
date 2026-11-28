@@ -15,12 +15,13 @@ from aiowiserbyfeller import (
     WiserByFellerAPI,
 )
 from homeassistant import config_entries
-from homeassistant.components import dhcp
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 import voluptuous as vol
 
@@ -29,11 +30,24 @@ from .const import (
     DEFAULT_API_USER,
     DEFAULT_IMPORT_USER,
     DOMAIN,
+    IMPORT_USER_UNKNOWN,
     OPTIONS_ALLOW_MISSING_GATEWAY_DATA,
 )
 from .exceptions import CannotConnect, InvalidAuth
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _import_user_form_default(stored: str | None) -> str:
+    """Resolve the import user prefilled in a form.
+
+    A missing or unknown stored value must not be offered as an actual default
+    (it would be sent to claim() verbatim), so fall back to the real default.
+    """
+    if not stored or stored == IMPORT_USER_UNKNOWN:
+        return DEFAULT_IMPORT_USER
+    return stored
+
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
@@ -56,8 +70,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
     MINOR_VERSION = 1
 
-    _reauth_entry: list[str, Any]
-    _reauth_entry_data: list[str, Any]
+    _reauth_entry: ConfigEntry
+    _reauth_entry_data: dict[str, Any]
     _discovered_host: str | None = None
     _discovered_name: str | None = None
 
@@ -131,7 +145,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_dhcp(self, discovery_info: dhcp.DhcpServiceInfo):
+    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo):
         """Handle a flow initialized by discovery."""
         try:
             session = async_get_clientsession(self.hass)
@@ -202,14 +216,77 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "sn": info["sn"],
             "host": user_input[CONF_HOST],
             "username": user_input[CONF_USERNAME],
+            CONF_IMPORTUSER: user_input[CONF_IMPORTUSER],
         }
 
-    async def async_step_reauth(self, entry_data: list[str, Any]):
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None):
+        """Handle reconfiguration of an existing entry (e.g. host IP changed)."""
+        reconfigure_entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                info = await self.validate_input(self.hass, user_input, True)
+            except (CannotConnect, UnsuccessfulRequest) as e:
+                err = str(e)
+                if "not a directory" in err:
+                    errors["base"] = "invalid_import_user"
+                elif "no site info" in err:
+                    errors["base"] = "no_site_info"
+                else:
+                    errors["base"] = "cannot_connect"
+                _LOGGER.exception("Failed to connect: %s", err)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+                _LOGGER.exception("Invalid authentication")
+            except ClientResponseError as e:
+                if e.status == 404:
+                    return self.async_abort(reason="not_wiser_gateway")
+                errors["base"] = "cannot_connect"
+                _LOGGER.exception("Unexpected exception")
+            except ConnectionTimeoutError:
+                errors["base"] = "connection_timeout"
+                _LOGGER.exception("Connection timeout")
+            except Exception:
+                _LOGGER.exception("Unexpected exception")
+                errors["base"] = "unknown"
+            else:
+                self._abort_if_unique_id_mismatch(reason="wrong_device")
+                return self.async_update_reload_and_abort(reconfigure_entry, data=info)
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_HOST,
+                        default=reconfigure_entry.data.get(CONF_HOST),
+                    ): cv.string,
+                    vol.Required(
+                        CONF_USERNAME,
+                        default=reconfigure_entry.data.get(
+                            CONF_USERNAME, DEFAULT_API_USER
+                        ),
+                    ): cv.string,
+                    vol.Required(
+                        CONF_IMPORTUSER,
+                        default=_import_user_form_default(
+                            reconfigure_entry.data.get(CONF_IMPORTUSER)
+                        ),
+                    ): cv.string,
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_reauth(self, entry_data: dict[str, Any]):
         """Handle configuration by re-auth."""
         self._reauth_entry_data = entry_data
-        self._reauth_entry = self.hass.config_entries.async_get_entry(
+        reauth_entry = self.hass.config_entries.async_get_entry(
             self.context["entry_id"]
         )
+        assert reauth_entry is not None
+        self._reauth_entry = reauth_entry
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None):
@@ -231,7 +308,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._reauth_entry,
                     data=info,
                 )
-                await self.hass.config_entries.async_reload(self._reauth_entry_id)
+                await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
 
                 return self.async_abort(reason="reauth_successful")
 
@@ -248,7 +325,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             CONF_USERNAME, DEFAULT_API_USER
                         ),
                     ): str,
-                    vol.Required(CONF_IMPORTUSER, default=DEFAULT_IMPORT_USER): str,
+                    vol.Required(
+                        CONF_IMPORTUSER,
+                        default=_import_user_form_default(
+                            self._reauth_entry_data.get(CONF_IMPORTUSER)
+                        ),
+                    ): str,
                 }
             ),
             errors=errors,

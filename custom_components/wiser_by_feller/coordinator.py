@@ -10,32 +10,48 @@ from typing import Any
 
 from aiowiserbyfeller import (
     AuthorizationFailed,
+    Button,
     Device,
     HvacGroup,
     Job,
     Load,
     Scene,
     Sensor,
+    SystemFlag,
     UnauthorizedUser,
     UnsuccessfulRequest,
     Websocket,
     WiserByFellerAPI,
 )
 from aiowiserbyfeller.const import LOAD_SUBTYPE_ONOFF_DTO, LOAD_TYPE_ONOFF
+from aiowiserbyfeller.enum import BlinkPattern
 import aiowiserbyfeller.errors
 from aiowiserbyfeller.util import parse_wiser_device_ref_c
 from homeassistant.core import ServiceCall
-from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers import device_registry as dr
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ServiceValidationError,
+)
+from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import OPTIONS_ALLOW_MISSING_GATEWAY_DATA
-from .exceptions import (
-    InvalidEntityChannelSpecified,
-    InvalidEntitySpecified,
-    UnexpectedGatewayResult,
+from .const import (
+    DOMAIN,
+    EVENT_BUTTON,
+    HA_BLUE,
+    LED_OFF_COLOR,
+    MIN_FIRMWARE_MANAGED_BUTTONS,
+    MIN_FIRMWARE_REFRESH_PROPERTIES,
+    OPTIONS_ALLOW_MISSING_GATEWAY_DATA,
 )
-from .util import rgb_tuple_to_hex
+from .exceptions import UnexpectedGatewayResult
+from .util import (
+    format_button_inputs,
+    resolve_button_inputs,
+    resolve_device_name,
+    rgb_tuple_to_hex,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,12 +61,12 @@ def get_unique_id(device: Device, load: Load | None) -> str:
     return device.id if load is None else f"{load.device}_{load.channel}"
 
 
-class WiserCoordinator(DataUpdateCoordinator):
+class WiserCoordinator(DataUpdateCoordinator[None]):
     """Class for coordinating all Wiser devices / entities."""
 
     def __init__(
         self,
-        hass,
+        hass: Any,
         api: WiserByFellerAPI,
         host: str,
         token: str,
@@ -66,20 +82,24 @@ class WiserCoordinator(DataUpdateCoordinator):
         self._hass = hass
         self._api = api
         self._options = options
-        self._loads = None
-        self._states = None
-        self._devices = None
-        self._device_ids_by_serial = None
-        self._scenes = None
-        self._sensors = None
-        self._system_health = None
-        self._hvac_groups = None
-        self._assigned_thermostats = {}
-        self._jobs = None
-        self._rooms = None
-        self._gateway = None
-        self._gateway_info = None
+        self._loads: dict[int, Any] | None = None
+        self._states: dict[int, Any] | None = None
+        self._devices: dict[str, Any] | None = None
+        self._device_ids_by_serial: dict[str, str] | None = None
+        self._scenes: dict[int, Any] | None = None
+        self._sensors: dict[int, Any] | None = None
+        self._system_flags: list[Any] | None = None
+        self._system_health: dict[str, Any] | None = None
+        self._hvac_groups: dict[int, Any] | None = None
+        self._assigned_thermostats: dict[str, int] = {}
+        self._jobs: dict[int, Any] | None = None
+        self._rooms: dict[int, Any] | None = None
+        self._gateway: Any = None
+        self._gateway_info: dict[str, Any] | None = None
+        self._managed_buttons: dict[int, Any] | None = None
+        self._findme_button_future: asyncio.Future | None = None
         self._ws = Websocket(host, token, _LOGGER)
+        self._ws_was_idle = False
 
     @property
     def loads(self) -> dict[int, Load] | None:
@@ -145,6 +165,16 @@ class WiserCoordinator(DataUpdateCoordinator):
         return self._system_health
 
     @property
+    def system_flags(self) -> list[SystemFlag] | None:
+        """A list of system flags of the connected µGateway."""
+        return self._system_flags
+
+    @property
+    def managed_buttons(self) -> dict[int, Button] | None:
+        """A dict of managed (registered) buttons, keyed by button ID."""
+        return self._managed_buttons
+
+    @property
     def api_host(self) -> str:
         """The API host (IP address)."""
         return self._api.auth.host
@@ -155,6 +185,26 @@ class WiserCoordinator(DataUpdateCoordinator):
         return (
             int(self.gateway_info["api"][:1]) if self.gateway_info is not None else None
         )
+
+    @property
+    def gateway_firmware_version(self) -> tuple[int, ...] | None:
+        """Parsed firmware version tuple, e.g. (6, 0, 41).
+
+        Firmware strings may carry a build suffix, e.g. "6.0.42-0"; the suffix is
+        stripped before parsing so only the dotted version components remain.
+        """
+        if self.gateway_info is None:
+            return None
+        try:
+            version = self.gateway_info["sw"].split("-", 1)[0]
+            return tuple(int(x) for x in version.split("."))
+        except (KeyError, ValueError):
+            return None
+
+    def supports_feature(self, min_firmware: tuple[int, ...]) -> bool:
+        """Return True if gateway firmware meets the minimum version requirement."""
+        v = self.gateway_firmware_version
+        return v is not None and v >= min_firmware
 
     @property
     def is_gen_b(self) -> bool:
@@ -173,27 +223,52 @@ class WiserCoordinator(DataUpdateCoordinator):
         """State if the µGateway supports HVAC groups (Gen B)."""
         return self.is_gen_b
 
-    async def async_set_status_light(self, call: ServiceCall) -> bool:
-        """Set the button illumination for a channel of a specific device."""
+    @property
+    def api(self) -> WiserByFellerAPI:
+        """Wiser by Feller API."""
+        return self._api
 
+    async def async_set_status_light(self, call: ServiceCall) -> None:
+        """Set the button illumination for a channel of a specific device."""
         channel = int(call.data["channel"])
         device_id = call.data["device"]
         registry = dr.async_get(self.hass)
         device = registry.async_get(device_id)
+        if (
+            device is None
+            or self._device_ids_by_serial is None
+            or self._devices is None
+        ):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="device_not_found",
+                translation_placeholders={"device_id": device_id},
+            )
         sn = device.serial_number
 
         if sn not in self._device_ids_by_serial:
-            raise InvalidEntitySpecified(f"Device {device_id} not found!")
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="device_not_found",
+                translation_placeholders={"device_id": device_id},
+            )
 
         wdevice = self._device_ids_by_serial[sn]
 
-        if channel >= len(self._devices[wdevice].inputs):
-            raise InvalidEntityChannelSpecified(
-                f"Device {device_id} does not have channel {channel}"
+        # Inputs also cover non-button entries (e.g. the sensor values of a
+        # room sensor or weather station), which have no status light.
+        buttons = resolve_button_inputs(self._devices[wdevice])
+        if channel not in buttons:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_channel",
+                translation_placeholders={
+                    "channel": str(channel),
+                    "channels": format_button_inputs(buttons) or "none",
+                },
             )
 
-        data = {
-            "color": rgb_tuple_to_hex(tuple(call.data["color"])),
+        data: dict[str, Any] = {
             "foreground_bri": call.data["brightness_on"],
             "background_bri": (
                 call.data["brightness_off"]
@@ -202,17 +277,321 @@ class WiserCoordinator(DataUpdateCoordinator):
             ),
         }
 
-        # TODO: Error Handling
-        # TODO: It appears the very first time it does not set the configuration
-        config = await self._api.async_get_device_config(wdevice)
-        await self._api.async_set_device_input_config(config["id"], channel, data)
-        await self._api.async_apply_device_config(config["id"])
+        # A single color and the foreground/background color pair are mutually
+        # exclusive: sending "color" alongside the pair makes the device use it
+        # for both states and silently discards the off color.
+        if "color_off" in call.data:
+            data["foreground_color"] = rgb_tuple_to_hex(tuple(call.data["color"]))
+            data["background_color"] = rgb_tuple_to_hex(tuple(call.data["color_off"]))
+        else:
+            data["color"] = rgb_tuple_to_hex(tuple(call.data["color"]))
 
-        return True
+        try:
+            config = await self._api.async_get_device_config(wdevice)
+            await self._api.async_set_device_input_config(config["id"], channel, data)
+            await self._api.async_apply_device_config(config["id"])
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="status_light_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
 
     async def async_ping_device(self, device_id: str) -> bool:
         """Device will light up the yellow LEDs of all buttons for a short time."""
         return await self._api.async_ping_device(device_id)
+
+    async def async_update_managed_buttons(self) -> None:
+        """Update managed buttons from µGateway."""
+        _LOGGER.debug("Attempting to update managed buttons from µGateway...")
+        buttons = await self._api.async_get_managed_buttons()
+        self._managed_buttons = {btn.id: btn for btn in buttons if btn.id is not None}
+
+    async def async_find_button(self) -> dict:
+        """Activate find-me mode and wait for a physical button press."""
+        if (
+            self._findme_button_future is not None
+            and not self._findme_button_future.done()
+        ):
+            raise ServiceValidationError("Find button operation already in progress")
+
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self._findme_button_future = future
+
+        try:
+            await self._api.async_find_buttons(
+                on=True,
+                time=2,
+                blink_pattern=BlinkPattern.RAMP,
+                color=HA_BLUE,
+            )
+            result = await asyncio.wait_for(future, timeout=120)
+        except asyncio.TimeoutError as err:
+            raise ServiceValidationError(
+                "No button was pressed within 2 minutes. Find-me mode cancelled."
+            ) from err
+        finally:
+            self._findme_button_future = None
+            await self._api.async_find_buttons(
+                on=False, time=0, blink_pattern=BlinkPattern.RAMP, color=LED_OFF_COLOR
+            )
+
+        if isinstance(result, int):
+            button = (
+                self._managed_buttons.get(result) if self._managed_buttons else None
+            )
+            return {
+                "button_id": result,
+                "device": button.device if button else None,
+                "channel": button.channel if button else None,
+            }
+
+        if isinstance(result, dict):
+            return {
+                "button_id": None,
+                "device": result.get("device"),
+                "channel": result.get("channel"),
+            }
+
+        return {"button_id": None, "device": None, "channel": None}
+
+    async def async_register_button(self, device: str, channel: int) -> Button:
+        """Register an available (sleeping) button on the µGateway."""
+        try:
+            created = await self._api.async_create_button(device, channel)
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="button_register_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_managed_buttons()
+
+        # The µGateway has been observed returning the created button as a
+        # single object although the API spec declares a list (reported
+        # upstream). aiowiserbyfeller then wraps each dict key in a Button
+        # whose raw_data is a string, so guard the shape here and fall back
+        # to the refreshed cache below.
+        button = next(
+            (
+                b
+                for b in created
+                if isinstance(b.raw_data, dict)
+                and b.device == device
+                and b.channel == channel
+                and b.id is not None
+            ),
+            None,
+        )
+        if button is None and self._managed_buttons:
+            button = next(
+                (
+                    b
+                    for b in self._managed_buttons.values()
+                    if b.device == device and b.channel == channel
+                ),
+                None,
+            )
+        if button is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="button_register_failed",
+                translation_placeholders={
+                    "error": (
+                        "µGateway did not return the created button for "
+                        f"{device}/{channel}"
+                    )
+                },
+            )
+        return button
+
+    async def async_unregister_button(self, button_id: int) -> Button:
+        """Unregister (delete) a managed button from the µGateway."""
+        try:
+            button = await self._api.async_delete_button(button_id)
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="button_unregister_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+        await self.async_update_managed_buttons()
+        return button
+
+    async def async_create_system_flag(
+        self, symbol: str, value: bool = False, name: str | None = None
+    ) -> SystemFlag:
+        """Create a new system flag on the µGateway."""
+        data: dict[str, Any] = {"symbol": symbol, "value": value}
+        if name is not None:
+            data["name"] = name
+
+        try:
+            created = await self._api.async_create_system_flag(
+                SystemFlag(data, self._api.auth)
+            )
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="system_flag_create_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_system_flags()
+        self.async_set_updated_data(None)
+        return created
+
+    async def async_update_system_flag(
+        self, flag_id: int, symbol: str | None = None, name: str | None = None
+    ) -> SystemFlag:
+        """Update metadata of an existing system flag on the µGateway.
+
+        Not to be confused with async_update_system_flags, which refreshes the
+        flag cache from the µGateway.
+        """
+        patch: dict[str, Any] = {}
+        if symbol is not None:
+            patch["symbol"] = symbol
+        if name is not None:
+            patch["name"] = name
+
+        try:
+            returned = await self._api.async_patch_system_flag(flag_id, patch)
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="system_flag_update_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_system_flags()
+        self.async_set_updated_data(None)
+        return SystemFlag(returned, self._api.auth)
+
+    async def async_assign_scene_flag(
+        self, job_id: int, flag_id: int, value: bool
+    ) -> list[dict]:
+        """Assign a system flag value to a scene job on the µGateway.
+
+        Smart buttons triggering the job light their frontset LED with the
+        "on" configuration while the flag matches the assigned value, and
+        running the job sets the flag to that value.
+        """
+        try:
+            job = await self._api.async_get_job(job_id)
+            flag_values = [fv for fv in job.flag_values if fv.get("flag") != flag_id]
+            flag_values.append({"flag": flag_id, "value": value})
+            updated = await self._api.async_update_job(
+                Job({"id": job_id, "flag_values": flag_values}, self._api.auth)
+            )
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="scene_flag_assign_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_jobs()
+        return updated.flag_values
+
+    async def async_unassign_scene_flag(self, job_id: int, flag_id: int) -> list[dict]:
+        """Remove a system flag assignment from a scene job on the µGateway."""
+        try:
+            job = await self._api.async_get_job(job_id)
+            flag_values = [fv for fv in job.flag_values if fv.get("flag") != flag_id]
+            if len(flag_values) == len(job.flag_values):
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="scene_flag_not_assigned",
+                )
+            updated = await self._api.async_update_job(
+                Job({"id": job_id, "flag_values": flag_values}, self._api.auth)
+            )
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="scene_flag_unassign_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_jobs()
+        return updated.flag_values
+
+    async def async_delete_system_flag(self, flag_id: int) -> SystemFlag:
+        """Delete an existing system flag from the µGateway."""
+        try:
+            deleted = await self._api.async_delete_system_flag(flag_id)
+        except UnsuccessfulRequest as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="system_flag_delete_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+
+        await self.async_update_system_flags()
+        self.async_set_updated_data(None)
+        return deleted
+
+    def resolve_managed_button_fields(self, button_id: int) -> dict:
+        """Return structured display fields for a managed button."""
+        empty: dict = {
+            "room_name": None,
+            "device_name": None,
+            "scene_name": None,
+            "channel_type": None,
+            "channel_position": None,
+        }
+
+        if self._managed_buttons is None or self._devices is None:
+            return empty
+
+        button = self._managed_buttons.get(button_id)
+        if button is None:
+            return empty
+
+        device = self._devices.get(button.device)
+        if device is None:
+            return empty
+
+        room_name = None
+        for output in device.outputs:
+            load_id = output.get("load")
+            if load_id is None or self._loads is None:
+                continue
+            load = self._loads.get(load_id)
+            if load is None:
+                continue
+            if (
+                load.room is not None
+                and self._rooms is not None
+                and load.room in self._rooms
+            ):
+                room_name = self._rooms[load.room]["name"]
+                break
+
+        device_name = resolve_device_name(device, None, None)
+
+        scene_name = None
+        job_id = button.raw_data.get("job")
+        if job_id is not None and self._scenes is not None:
+            for scene in self._scenes.values():
+                if scene.job == job_id:
+                    scene_name = scene.name
+                    break
+
+        # Which physical button on the front the channel refers to, so callers
+        # don't have to guess from the channel number alone.
+        channel_info = resolve_button_inputs(device).get(button.channel, {})
+
+        return {
+            "room_name": room_name,
+            "device_name": device_name,
+            "scene_name": scene_name,
+            "channel_type": channel_info.get("sub_type") or None,
+            "channel_position": channel_info.get("position"),
+        }
 
     async def _async_update_data(self) -> None:
         """Fetch data from API endpoint.
@@ -250,6 +629,10 @@ class WiserCoordinator(DataUpdateCoordinator):
                 async with asyncio.timeout(10):
                     await self.async_update_scenes()
 
+            if self._system_flags is None:
+                async with asyncio.timeout(10):
+                    await self.async_update_system_flags()
+
             if self._sensors is None and self.gateway_supports_sensors:
                 async with asyncio.timeout(10):
                     await self.async_update_sensors()
@@ -257,6 +640,15 @@ class WiserCoordinator(DataUpdateCoordinator):
             if self._hvac_groups is None and self.gateway_supports_hvac_groups:
                 async with asyncio.timeout(10):
                     await self.async_update_hvac_groups()
+
+            if self._managed_buttons is None:
+                self._managed_buttons = {}
+                if self.supports_feature(MIN_FIRMWARE_MANAGED_BUTTONS):
+                    try:
+                        async with asyncio.timeout(10):
+                            await self.async_update_managed_buttons()
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.warning("Failed to load managed buttons: %s", err)
 
             async with asyncio.timeout(10):
                 await self.async_update_states()
@@ -266,6 +658,20 @@ class WiserCoordinator(DataUpdateCoordinator):
 
             _LOGGER.debug("Successfully updated data from µGateway.")
 
+            # Reconnect WebSocket if it has died
+            if self._ws.is_idle():
+                if not self._ws_was_idle:
+                    _LOGGER.warning(
+                        "WebSocket connection to µGateway is idle/disconnected. Reconnecting..."
+                    )
+                    self._ws_was_idle = True
+                await self.ws_close()
+                self._ws.reset_error_count()
+                self._ws.init()
+            elif self._ws_was_idle:
+                _LOGGER.info("WebSocket connection to µGateway re-established.")
+                self._ws_was_idle = False
+
         except asyncio.TimeoutError as err:
             raise UpdateFailed("Timeout while fetching data from µGateway") from err
         except (AuthorizationFailed, UnauthorizedUser) as err:
@@ -274,35 +680,91 @@ class WiserCoordinator(DataUpdateCoordinator):
             raise ConfigEntryAuthFailed from err
         except UnsuccessfulRequest as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
+        except UnexpectedGatewayResult as err:
+            raise ConfigEntryError from err
+
+    async def ws_close(self) -> None:
+        """Close the WebSocket connection if it exists."""
+        await self._ws.async_close()
 
     def ws_init(self) -> None:
         """Set up websocket with µGateway to receive load updates."""
         self._ws.subscribe(self.ws_update_data)
         self._ws.init()
-        # TODO: Check connection / reconnect -> Watchdog
+        # WebSocket reconnection is handled in _async_update_data()
 
     def ws_update_data(self, data: dict) -> None:
         """Process websocket data update."""
         if self._states is None:
             return  # State is not ready yet.
 
+        if "findme" in data:
+            if "button" in data["findme"]:
+                _LOGGER.debug(
+                    "Websocket findme button event received: %s", data["findme"]
+                )
+                if self._findme_button_future and not self._findme_button_future.done():
+                    self._findme_button_future.set_result(data["findme"]["button"])
+            return  # findme events don't update entity state
+
         if "load" in data:
             _LOGGER.debug("Websocket load data update received: %s", data["load"])
             self._states[data["load"]["id"]] = data["load"]["state"]
         elif "sensor" in data:
             _LOGGER.debug("Websocket sensor data update received: %s", data["sensor"])
-            self._states[data["sensor"]["id"]] = data["sensor"]
+            sid = data["sensor"]["id"]
+            # The WebSocket payload is partial (only id + value). Merge into the
+            # existing full raw_data so type/device/unit fields are preserved.
+            if sid in self._states and isinstance(self._states[sid], dict):
+                self._states[sid] = {**self._states[sid], **data["sensor"]}
+            else:
+                self._states[sid] = data["sensor"]
         elif "hvacgroup" in data:
             _LOGGER.debug(
                 "Websocket hvacgroup data update received: %s", data["hvacgroup"]
             )
             self._states[data["hvacgroup"]["id"]] = data["hvacgroup"]["state"]
+        elif "flag" in data:
+            _LOGGER.debug("Websocket flag data update received: %s", data["flag"])
+            flag_data = data["flag"]
+            flag = next(
+                (f for f in self._system_flags or [] if f.id == flag_data.get("id")),
+                None,
+            )
+            if flag is not None:
+                flag.raw_data = flag_data
+            elif self._system_flags is not None:
+                # A flag created outside Home Assistant — add it so its entity
+                # appears without waiting for the next poll.
+                self._system_flags.append(SystemFlag(flag_data, self._api.auth))
         elif "westgroup" in data:
             # This would probably send updates when Wiser WEST group events happen, e.g. when a cover
             # is retracted due to a wind or rain event. Data updates are handled in the sensor domain
             _LOGGER.debug(
                 "Websocket westgroup data update received: %s", data["westgroup"]
             )
+        elif "button" in data:
+            # Physical button presses. These don't mutate load state, they're fired on the HA bus for
+            # device triggers and raw event automations to consume.
+            btn = data["button"]
+            _LOGGER.debug("Websocket button event received: %s", btn)
+            cmd = btn.get("cmd") or {}
+            button_id = btn.get("id")
+            event = cmd.get("event")
+            if button_id is None or event is None:
+                _LOGGER.debug("Ignoring incomplete button event: %s", btn)
+                return
+            if self.config_entry is not None:
+                self.hass.bus.async_fire(
+                    EVENT_BUTTON,
+                    {
+                        "config_entry_id": self.config_entry.entry_id,
+                        "button_id": button_id,
+                        "event": event,
+                        "type": cmd.get("type"),
+                    },
+                )
+            return  # button events don't update entity state
         else:
             _LOGGER.debug("Unsupported websocket data update received: %s", data)
 
@@ -311,18 +773,31 @@ class WiserCoordinator(DataUpdateCoordinator):
     async def async_update_loads(self) -> None:
         """Update Wiser device loads from µGateway."""
         _LOGGER.debug("Attempting to update device loads from µGateway...")
-        self._loads = {load.id: load for load in await self._api.async_get_used_loads()}
+        loads = await self._api.async_get_used_loads()
+        self._loads = {load.id: load for load in loads}
+        self._sync_unknown_type_issues(loads, "load", extra_log_attrs=["sub_type"])
 
     async def async_update_devices(self) -> None:
         """Update Wiser devices from µGateway."""
         result = {}
         serials = {}
+        gateway = self._gateway
+        validation_failed = False
 
         _LOGGER.debug(
             "Attempting to update detailed device information from µGateway..."
         )
         for device in await self._api.async_get_devices_detail():
-            self.validate_device_data(device)
+            try:
+                self.validate_device_data(device)
+            except UnexpectedGatewayResult:
+                validation_failed = True
+                continue  # issue already created; process remaining devices
+
+            ir.async_delete_issue(
+                self.hass, DOMAIN, f"missing_device_data_{device.id or 'unknown'}"
+            )
+
             result[device.id] = device
             serials[device.combined_serial_number] = device.id
 
@@ -330,18 +805,33 @@ class WiserCoordinator(DataUpdateCoordinator):
 
             if (
                 info["wlan"]
-                and self.gateway is not None
-                and self.gateway.combined_serial_number != device.combined_serial_number
+                and gateway is not None
+                and gateway.combined_serial_number != device.combined_serial_number
             ):
                 raise UnexpectedGatewayResult(
-                    f"Multiple WLAN devices returned: {self.gateway.combined_serial_number} and {device.combined_serial_number}"
+                    translation_domain=DOMAIN,
+                    translation_key="multiple_wlan_devices",
+                    translation_placeholders={
+                        "first": gateway.combined_serial_number,
+                        "second": device.combined_serial_number,
+                    },
                 )
 
             if info["wlan"]:
-                self._gateway = device
+                gateway = device
+
+        if validation_failed:
+            raise UnexpectedGatewayResult(
+                translation_domain=DOMAIN,
+                translation_key="unexpected_gateway_result",
+                translation_placeholders={
+                    "error": "Incomplete device data — see the Repairs panel."
+                },
+            )
 
         self._devices = result
         self._device_ids_by_serial = serials
+        self._gateway = gateway
 
     def validate_device_data(self, device: Device):
         """Validate API response for critical object keys."""
@@ -351,7 +841,28 @@ class WiserCoordinator(DataUpdateCoordinator):
         try:
             device.validate_data()
         except aiowiserbyfeller.errors.UnexpectedGatewayResponse as e:
-            raise UnexpectedGatewayResult(f"{e}") from e
+            device_id = device.id or "unknown"
+            entry_id = self.config_entry.entry_id if self.config_entry else None
+            can_auto_fix = self.supports_feature(MIN_FIRMWARE_REFRESH_PROPERTIES)
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                f"missing_device_data_{device_id}",
+                is_fixable=True,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="missing_device_data",
+                translation_placeholders={"device_id": device_id},
+                data={
+                    "entry_id": entry_id,
+                    "device_id": device_id,
+                    "can_auto_fix": can_auto_fix,
+                },
+            )
+            raise UnexpectedGatewayResult(
+                translation_domain=DOMAIN,
+                translation_key="unexpected_gateway_result",
+                translation_placeholders={"error": str(e)},
+            ) from e
 
     async def async_update_rooms(self) -> None:
         """Update Wiser rooms from µGateway."""
@@ -399,9 +910,9 @@ class WiserCoordinator(DataUpdateCoordinator):
     async def async_update_sensors(self) -> None:
         """Update Wiser sensors from µGateway."""
         _LOGGER.debug("Attempting to update sensors from µGateway...")
-        self._sensors = {
-            sensor.id: sensor for sensor in await self._api.async_get_sensors()
-        }
+        sensors = await self._api.async_get_sensors()
+        self._sensors = {sensor.id: sensor for sensor in sensors}
+        self._sync_unknown_type_issues(sensors, "sensor")
 
     async def async_update_hvac_groups(self) -> None:
         """Update Wiser HVAC groups from µGateway."""
@@ -418,6 +929,11 @@ class WiserCoordinator(DataUpdateCoordinator):
             self._assigned_thermostats[group.thermostat_ref.unprefixed_address] = (
                 group.id
             )
+
+    async def async_update_system_flags(self) -> None:
+        """Update Wiser system flags from µGateway."""
+        _LOGGER.debug("Attempting to update system flags from µGateway...")
+        self._system_flags = await self._api.async_get_system_flags()
 
     async def async_update_system_health(self) -> None:
         """Update Wiser system health from µGateway."""
@@ -442,3 +958,46 @@ class WiserCoordinator(DataUpdateCoordinator):
         delay = config["outputs"][load.channel]["delay_ms"]
 
         return delay < 10000
+
+    def _sync_unknown_type_issues(
+        self,
+        items: list,
+        kind: str,
+        extra_log_attrs: list[str] | None = None,
+    ) -> None:
+        """Create or delete HA issues for items with unknown types."""
+        for item in items:
+            issue_id = f"unknown_{kind}_type_{item.id}"
+            if type(item) is Load:
+                extra_str = ""
+                if extra_log_attrs:
+                    extra_str = (
+                        " ("
+                        + ", ".join(
+                            f"{a}: '{getattr(item, a)}'" for a in extra_log_attrs
+                        )
+                        + ")"
+                    )
+                _LOGGER.warning(
+                    "%s %s ('%s') has unknown type '%s'%s and will be ignored",
+                    kind.capitalize(),
+                    item.id,
+                    item.name,
+                    item.type,
+                    extra_str,
+                )
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=f"unknown_{kind}_type",
+                    translation_placeholders={
+                        "item_type": str(item.type),
+                        "item_id": str(item.id),
+                        "item_name": str(item.name or item.id),
+                    },
+                )
+            else:
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
