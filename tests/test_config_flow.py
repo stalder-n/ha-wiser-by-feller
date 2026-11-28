@@ -606,6 +606,7 @@ async def test_reconfigure_wrong_device(hass: HomeAssistant, mock_setup_entry) -
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_device"
+    mock_auth.claim.assert_not_awaited()
 
 
 async def test_reconfigure_cannot_connect(

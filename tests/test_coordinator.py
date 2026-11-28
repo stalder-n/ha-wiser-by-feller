@@ -1,9 +1,9 @@
 """Tests for WiserCoordinator."""
 
 import asyncio
-import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientConnectionError
 from aiowiserbyfeller import (
     AuthorizationFailed,
     Button,
@@ -98,16 +98,8 @@ def mock_api():
 
 @pytest.fixture
 def coordinator(hass, mock_api):
-    """Return a WiserCoordinator with a mocked websocket (is_idle=False)."""
-    mock_ws = MagicMock()
-    mock_ws.is_idle.return_value = False
-    mock_ws.async_close = AsyncMock()
-
-    with patch(
-        "custom_components.wiser_by_feller.coordinator.Websocket",
-        return_value=mock_ws,
-    ):
-        return WiserCoordinator(hass, mock_api, MOCK_HOST, MOCK_TOKEN, {})
+    """Return a WiserCoordinator with a mocked REST API."""
+    return WiserCoordinator(hass, mock_api, MOCK_HOST, MOCK_TOKEN, {})
 
 
 # ── gateway version ──────────────────────────────────────────────────────────
@@ -828,29 +820,59 @@ async def test_unassign_scene_flag_not_assigned_raises(coordinator, mock_api):
     mock_api.async_update_job.assert_not_awaited()
 
 
-async def test_ws_idle_logs_warning_once(coordinator, mock_api, caplog):
-    """WebSocket idle triggers a warning only on the first detection, not every poll."""
-    coordinator._ws.is_idle.return_value = True
+async def test_websocket_reconnects_and_unload_closes_connection(coordinator):
+    """Retry a failed handshake and cancel the active socket on unload."""
+    refresh = AsyncMock()
+    socket_entered = asyncio.Event()
+    socket_exited = asyncio.Event()
 
-    with caplog.at_level(logging.WARNING):
-        await coordinator._async_update_data()
-        await coordinator._async_update_data()
+    async def receive():
+        socket_entered.set()
+        yield await asyncio.Future()
 
-    warnings = [r for r in caplog.records if "idle" in r.message.lower()]
-    assert len(warnings) == 1
-    assert coordinator._ws_was_idle is True
+    async def close(*exc_info):
+        socket_exited.set()
+
+    failed_connection = MagicMock()
+    failed_connection.__aenter__.side_effect = ClientConnectionError("offline")
+    live_connection = MagicMock()
+    live_connection.__aenter__.return_value.__aiter__.side_effect = receive
+    live_connection.__aexit__.side_effect = close
+    session = MagicMock()
+    session.ws_connect.side_effect = [failed_connection, live_connection]
+
+    module = "custom_components.wiser_by_feller.coordinator"
+    with (
+        patch.object(coordinator, "async_request_refresh", refresh),
+        patch(f"{module}.async_get_clientsession", return_value=session),
+        patch(f"{module}._WEBSOCKET_RETRY_DELAY", 0),
+    ):
+        coordinator.ws_init()
+        coordinator.ws_init()
+        try:
+            await asyncio.wait_for(socket_entered.wait(), timeout=2)
+            assert coordinator.websocket_connected
+            assert session.ws_connect.call_count == 2
+            refresh.assert_awaited_once()
+        finally:
+            await coordinator.ws_close()
+
+    assert socket_exited.is_set()
+    assert not coordinator.websocket_connected
 
 
-async def test_ws_idle_recovery_logs_info(coordinator, mock_api, caplog):
-    """After being idle, a successful reconnect logs an info recovery message."""
-    coordinator._ws_was_idle = True
-    coordinator._ws.is_idle.return_value = False
+async def test_refresh_reconciles_missed_system_flag_changes(coordinator, mock_api):
+    """Polling catches external flag changes missed while disconnected."""
+    existing = SystemFlag({"id": 1, "value": False}, mock_api.auth)
+    changed = SystemFlag({"id": 1, "value": True}, mock_api.auth)
+    mock_api.async_get_system_flags.side_effect = [[existing], [changed], []]
 
-    with caplog.at_level(logging.INFO):
-        await coordinator._async_update_data()
-
-    assert coordinator._ws_was_idle is False
-    assert any("re-established" in r.message.lower() for r in caplog.records)
+    await coordinator._async_update_data()
+    assert coordinator.system_flags == [existing]
+    await coordinator._async_update_data()
+    assert coordinator.system_flags == [changed]
+    await coordinator._async_update_data()
+    assert coordinator.system_flags == []
 
 
 # ── status light ──────────────────────────────────────────────────────────────

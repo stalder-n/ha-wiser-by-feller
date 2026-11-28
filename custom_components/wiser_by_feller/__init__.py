@@ -635,76 +635,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     wiser_coordinator = WiserCoordinator(
         hass, api, entry.data["host"], entry.data["token"], entry.options
     )
-    wiser_coordinator.ws_init()
-
     entry.runtime_data = wiser_coordinator
 
     await wiser_coordinator.async_config_entry_first_refresh()
     await async_setup_gateway(hass, entry, wiser_coordinator)
-    await async_remove_stale_devices(hass, entry, wiser_coordinator)
+    # A successful gateway response can still omit devices. Keep their registry entries.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    wiser_coordinator.ws_init()
 
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    coordinator: WiserCoordinator = entry.runtime_data
-    await coordinator.ws_close()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-
-
-async def async_remove_stale_devices(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    coord: WiserCoordinator,
-) -> None:
-    """Remove device registry entries no longer present in the Wiser gateway.
-
-    Only runs when the coordinator holds a complete picture of the loads and
-    devices. If the gateway returned partial data (e.g. a transient failure or
-    the "Allow missing µGateway data" option), the expected set would be
-    incomplete, and we could wrongly delete valid devices together with their
-    entities, history and automations. In that case we skip cleanup entirely.
-    """
-    if coord.loads is None or coord.devices is None:
-        _LOGGER.debug("Skipping stale device cleanup: coordinator data is incomplete.")
-        return
-
-    device_registry = dr.async_get(hass)
-
-    expected: set[str] = set()
-
-    if coord.gateway is not None:
-        expected.add(coord.gateway.combined_serial_number)
-    else:
-        expected.add(entry.title)
-
-    for load in coord.loads.values():
-        expected.add(f"{load.device}_{load.channel}")
-
-    for device in coord.devices.values():
-        expected.add(device.id)
-
-    for hvac_group in (coord.hvac_groups or {}).values():
-        if hvac_group.thermostat_ref is not None:
-            expected.add(f"{hvac_group.thermostat_ref.unprefixed_address}_hvac_group")
-
-    for device_entry in dr.async_entries_for_config_entry(
-        device_registry, entry.entry_id
-    ):
-        if any(
-            domain == DOMAIN and identifier not in expected
-            for domain, identifier in device_entry.identifiers
-        ):
-            _LOGGER.debug(
-                "Detaching stale device %s from config entry", device_entry.name
-            )
-            # Detach this config entry rather than deleting outright: HA removes
-            # the device only if no other config entry still references it.
-            device_registry.async_update_device(
-                device_entry.id, remove_config_entry_id=entry.entry_id
-            )
+    if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        coordinator: WiserCoordinator = entry.runtime_data
+        await coordinator.ws_close()
+    return unload_ok
 
 
 async def async_setup_gateway(

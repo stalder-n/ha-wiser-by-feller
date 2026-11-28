@@ -6,7 +6,7 @@ import logging
 from typing import Any
 
 from aiowiserbyfeller import DaliRgbw, DaliTw, Device, Dim, Load, OnOff
-from aiowiserbyfeller.const import KIND_LIGHT
+from aiowiserbyfeller.const import KIND_LIGHT, KIND_SWITCH
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import WiserCoordinator
-from .entity import WiserEntity
+from .entity import WiserEntity, has_legacy_light_entity
 from .util import brightness_to_wiser, wiser_to_brightness
 
 PARALLEL_UPDATES = 0
@@ -46,7 +46,13 @@ async def async_setup_entry(
 
         if await coordinator.async_is_onoff_impulse_load(load):
             continue  # See button.py
-        if isinstance(load, OnOff) and (load.kind == KIND_LIGHT or load.kind is None):
+        if isinstance(load, OnOff) and (
+            load.kind in (KIND_LIGHT, None)
+            or (
+                load.kind == KIND_SWITCH
+                and has_legacy_light_entity(hass, entry, device, load)
+            )
+        ):
             entities.append(WiserOnOffEntity(coordinator, load, device, room))
         elif isinstance(load, DaliTw):
             entities.append(WiserDimTwEntity(coordinator, load, device, room))
